@@ -43,10 +43,12 @@
 // like the original.
 //
 // HOST NOTES:
-//   • NPPM_SETSTATUSBAR is a host no-op on macOS, so the original's "✎C::S <n> |
-//     <lang>" status-bar text cannot be shown there. We surface the same live
-//     counter through the Settings dialog title and an explicit "Show status"
-//     menu command / NSAlert instead.
+//   • The original's live status-bar counter ("✎C::S <n> | <lang>") IS ported:
+//     the host routes NPPM_SETSTATUSBAR to a dedicated middle status-bar field.
+//     One deviation: Windows appends NPPM_GETLANGUAGEDESC ("C++ source file"),
+//     which this host does not implement — we append the Code::Stats language
+//     name instead (the language the XP is actually credited to), refreshed on
+//     activity, NPPN_READY, NPPN_LANGCHANGED and NPPN_BUFFERACTIVATED.
 //   • The original fetched an updated extension_mapping.json and did a plugin
 //     self-update version check over the network on every launch. Both are
 //     non-essential convenience/telemetry and are omitted in the port; the
@@ -71,7 +73,7 @@
 // Constants (mirror Constants.cs)
 // ─────────────────────────────────────────────────────────────────────────────
 static const char *PLUGIN_NAME   = "Code::Stats";
-static const char *PLUGIN_VERSION = "1.1.1";                 // matches Windows AssemblyFileVersion lineage
+static const char *PLUGIN_VERSION = "1.0.0";                 // our macOS release lineage
 static const char *API_ENDPOINT  = "https://codestats.net/api/";
 static const int   kPulseFrequencyMs = 10000;                // CodeStatsPackage.pulseFrequency
 
@@ -337,6 +339,13 @@ std::map<std::string, std::string> loadJsonStringMap(const std::string &path) {
     @autoreleasepool {
         NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path.c_str()]];
         if (!data) return out;
+        // The Windows resource file starts with a UTF-8 BOM; strip it before
+        // parsing so the mapping can never silently come back empty.
+        if (data.length >= 3) {
+            const unsigned char *b = (const unsigned char *)data.bytes;
+            if (b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF)
+                data = [data subdataWithRange:NSMakeRange(3, data.length - 3)];
+        }
         NSError *err = nil;
         id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
         if (![obj isKindOfClass:[NSDictionary class]]) return out;
@@ -364,13 +373,6 @@ int currentLangType() {
     int t = L_TEXT;
     app(NPPM_GETCURRENTLANGTYPE, 0, (intptr_t)&t);
     return t;
-}
-
-std::string currentLangDesc() {
-    char buff[2048]; buff[0] = '\0';
-    intptr_t r = app(NPPM_GETLANGUAGEDESC, (uintptr_t)currentLangType(), (intptr_t)buff);
-    if (r == -1) return "";
-    return std::string(buff);
 }
 
 // LEXER_LANGUAGE → Code::Stats name (verbatim from GetLangName switch).
@@ -575,6 +577,25 @@ std::string pulseUrl(bool *usesCustom) {
     return url;
 }
 
+// ── status bar (== UpdateStatusbar) ──────────────────────────────────────────
+// "✎C::S <count> | <language>". Windows appends NPPM_GETLANGUAGEDESC; this
+// host does not implement that message, so we append the Code::Stats language
+// the XP is credited to instead. Only re-sent when the text changes, like the
+// original's _lastStatusBarDocTypeText guard. Main thread only.
+std::string gLastStatusText;
+
+void updateStatusbar() {
+    if (gShuttingDown) return;
+    long count;
+    { std::lock_guard<std::mutex> lock(gMutex); count = gCurrentCount; }
+    std::string lang = currentCodeStatsLanguage();
+    std::string text = "\xE2\x9C\x8E" "C::S " + std::to_string(count);   // ✎
+    if (!iniTrim(lang).empty()) text += " | " + lang;
+    if (text != gLastStatusText)
+        app(NPPM_SETSTATUSBAR, 0 /*STATUSBAR_DOC_TYPE*/, (intptr_t)text.c_str());
+    gLastStatusText = text;
+}
+
 void showAlert(NSString *title, NSString *msg) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
@@ -725,12 +746,17 @@ void processPendingPulsesAsync() {
             int rc = sendOnePulse(p, &status);
             if (rc != 0) {
                 // Requeue at the front and stop (matches "Requeue, since we failed").
-                std::lock_guard<std::mutex> lock(gMutex);
-                gPulseQueue.push_front(p);
-                gFlushInFlight = false;
+                {
+                    std::lock_guard<std::mutex> lock(gMutex);
+                    gPulseQueue.push_front(p);
+                    gFlushInFlight = false;
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{ updateStatusbar(); });
                 return;
             }
         }
+        // Queue drained (== the original's UpdateStatusbar after ProcessPendingPulses).
+        dispatch_async(dispatch_get_main_queue(), ^{ updateStatusbar(); });
     });
 }
 
@@ -756,6 +782,7 @@ void timerFired() {
         if (gFlushInFlight) return;
         gFlushInFlight = true;
     }
+    updateStatusbar();   // currentCount was reset by the flush
     processPendingPulsesAsync();
 }
 
@@ -775,6 +802,7 @@ void handleActivity() {
         pulseAddXp(gCurrentPulse, lang, 1);
         gLastActivity = nowEpoch();
     }
+    updateStatusbar();   // == UpdateStatusbar() right after currentCount += 1
     startOrRestartTimer();
 }
 
@@ -1034,13 +1062,11 @@ void cmdSettings() { openSettingsDialog(); }
 void cmdShowStatus() {
     @autoreleasepool {
         long count; { std::lock_guard<std::mutex> lock(gMutex); count = gCurrentCount; }
-        std::string desc = currentLangDesc();
+        size_t queued; { std::lock_guard<std::mutex> lock(gMutex); queued = gPulseQueue.size(); }
         std::string lang = currentCodeStatsLanguage();
         NSString *msg = [NSString stringWithFormat:
-            @"XP this session: %ld\nCurrent language (Code::Stats): %s%s%s",
-            count, lang.c_str(),
-            desc.empty() ? "" : "\nDocument type: ",
-            desc.empty() ? "" : desc.c_str()];
+            @"XP in current pulse: %ld\nQueued pulses: %zu\nCurrent language (Code::Stats): %s",
+            count, queued, lang.c_str()];
         NSAlert *a = [[NSAlert alloc] init];
         a.messageText = @"Code::Stats";
         a.informativeText = msg;
@@ -1100,6 +1126,15 @@ extern "C" NPP_EXPORT void beNotified(SCNotification *n) {
             // only start counting once we're ready (== nppStarted = true).
             gNppStarted = true;
             initializeOnce();
+            updateStatusbar();           // == UpdateStatusbar() on NPPN_READY
+            return;
+
+        case NPPN_LANGCHANGED:           // == the original's NPPN_LANGCHANGED case
+        case NPPN_BUFFERACTIVATED:       // macOS extra: keep the language segment
+                                         // current on tab switches (the Windows
+                                         // status bar is repainted by N++ itself
+                                         // there; our middle field is ours alone)
+            if (gNppStarted && !gShuttingDown) updateStatusbar();
             return;
 
         case NPPN_SHUTDOWN:

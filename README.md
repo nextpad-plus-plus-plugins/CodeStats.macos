@@ -60,14 +60,23 @@ A custom mapping can be placed at
 
 ## macOS notes / differences from Windows
 
-- The Windows plugin showed a live `✎C::S <n> | <type>` counter in the status
-  bar. `NPPM_SETSTATUSBAR` is a no-op in the macOS host, so the live counter is
-  surfaced through **Plugins → Code::Stats → Show status** and in the settings
-  window title instead.
+- The live status-bar counter **is** ported: `✎C::S <n> | <language>` appears
+  in the host's middle status-bar field, updated on every counted keystroke,
+  on language change and on tab switch. One difference: Windows appends the
+  editor's document-type description (`NPPM_GETLANGUAGEDESC`), which this host
+  does not implement — the macOS build appends the **Code::Stats language the
+  XP is credited to** instead (arguably more informative). The counter is also
+  available via **Plugins → Code::Stats → Show status** and in the settings
+  window title.
 - The original fetched an updated `extension_mapping.json` and ran a plugin
   self-update version check over the network on each launch. These are
-  non-essential and are omitted; the bundled `extension_mapping.json` is used.
+  non-essential and are omitted; the bundled `extension_mapping.json` is used
+  (byte-identical to the Windows resource) and plugin updates come through
+  Plugins Admin.
 - Transport is `NSURLSession` (replacing .NET `HttpClient`/`WebClient`).
+- `toolbar.png` / `toolbar_dark.png` are 60×60 with a transparent background
+  (generated from the bundled Code::Stats logo), so the host's optional
+  toolbar-icon colorization tints the glyph correctly.
 
 ## Building
 
