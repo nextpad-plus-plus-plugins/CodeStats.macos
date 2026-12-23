@@ -45,10 +45,11 @@
 // HOST NOTES:
 //   • The original's live status-bar counter ("✎C::S <n> | <lang>") IS ported:
 //     the host routes NPPM_SETSTATUSBAR to a dedicated middle status-bar field.
-//     One deviation: Windows appends NPPM_GETLANGUAGEDESC ("C++ source file"),
-//     which this host does not implement — we append the Code::Stats language
-//     name instead (the language the XP is actually credited to), refreshed on
-//     activity, NPPN_READY, NPPN_LANGCHANGED and NPPN_BUFFERACTIVATED.
+//     Windows appends NPPM_GETLANGUAGEDESC ("C++ source file") — answered by
+//     host 1.1.5+ and used here too; on older hosts (message returns 0) we
+//     append the Code::Stats language name instead (the language the XP is
+//     actually credited to). Refreshed on activity, NPPN_READY,
+//     NPPN_LANGCHANGED and NPPN_BUFFERACTIVATED.
 //   • The original fetched an updated extension_mapping.json and did a plugin
 //     self-update version check over the network on every launch. Both are
 //     non-essential convenience/telemetry and are omitted in the port; the
@@ -73,7 +74,7 @@
 // Constants (mirror Constants.cs)
 // ─────────────────────────────────────────────────────────────────────────────
 static const char *PLUGIN_NAME   = "Code::Stats";
-static const char *PLUGIN_VERSION = "1.0.0";                 // our macOS release lineage
+static const char *PLUGIN_VERSION = "1.0.1";                 // our macOS release lineage
 static const char *API_ENDPOINT  = "https://codestats.net/api/";
 static const int   kPulseFrequencyMs = 10000;                // CodeStatsPackage.pulseFrequency
 
@@ -578,17 +579,32 @@ std::string pulseUrl(bool *usesCustom) {
 }
 
 // ── status bar (== UpdateStatusbar) ──────────────────────────────────────────
-// "✎C::S <count> | <language>". Windows appends NPPM_GETLANGUAGEDESC; this
-// host does not implement that message, so we append the Code::Stats language
-// the XP is credited to instead. Only re-sent when the text changes, like the
-// original's _lastStatusBarDocTypeText guard. Main thread only.
+// "✎C::S <count> | <language>". Windows appends NPPM_GETLANGUAGEDESC ("C++
+// source file"; UDL buffers answer "User Defined language file - <name>").
+// Host 1.1.5+ implements it (returns the UTF-8 byte length; lParam NULL is a
+// length-only probe); older hosts return 0 for the unknown message and we
+// keep appending the Code::Stats language the XP is credited to, as before.
+// Only re-sent when the text changes, like the original's
+// _lastStatusBarDocTypeText guard. Main thread only.
+std::string hostLanguageDesc() {
+    int type = -1;
+    app(NPPM_GETCURRENTLANGTYPE, 0, (intptr_t)&type);
+    if (type < 0) return {};
+    const intptr_t len = app(NPPM_GETLANGUAGEDESC, (uintptr_t)type, 0);
+    if (len <= 0 || len >= 1024) return {};   // 0 = old host or unknown id
+    char buf[1024] = {0};
+    if (app(NPPM_GETLANGUAGEDESC, (uintptr_t)type, (intptr_t)buf) <= 0) return {};
+    return std::string(buf);
+}
+
 std::string gLastStatusText;
 
 void updateStatusbar() {
     if (gShuttingDown) return;
     long count;
     { std::lock_guard<std::mutex> lock(gMutex); count = gCurrentCount; }
-    std::string lang = currentCodeStatsLanguage();
+    std::string lang = hostLanguageDesc();                 // Windows parity (1.1.5+)
+    if (iniTrim(lang).empty()) lang = currentCodeStatsLanguage();   // old-host fallback
     std::string text = "\xE2\x9C\x8E" "C::S " + std::to_string(count);   // ✎
     if (!iniTrim(lang).empty()) text += " | " + lang;
     if (text != gLastStatusText)
